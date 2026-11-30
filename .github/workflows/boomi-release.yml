@@ -1,0 +1,148 @@
+name: Boomi release
+
+# Release definitions live in InterfaceDefs/<name>.mf.Test and InterfaceDefs/<name>.mf.Prod.
+#   push to main    -> every changed definition: plan, then (after approval) apply, Test before Prod
+#   manual dispatch -> one definition; mode "plan" previews only, "apply" also deploys (main branch only)
+on:
+  workflow_dispatch:
+    inputs:
+      definition:
+        description: 'Release definition, path from the repo root (e.g. InterfaceDefs/customer-mock.mf.Prod)'
+        required: true
+        type: string
+      mode:
+        description: 'plan = preview only. apply = preview, then deploy after approval'
+        type: choice
+        options: [plan, apply]
+        default: plan
+  push:
+    branches: [main]
+    paths:
+      - 'InterfaceDefs/*.mf.Test'
+      - 'InterfaceDefs/*.mf.Prod'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash          # bash with pipefail, so a failing plan fails the step even when piped to tee
+
+jobs:
+  discover:
+    runs-on: [self-hosted, linux, X64]      # or [ubuntu-latest]
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      any: ${{ steps.find.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4            # pin actions to a commit SHA per your policy
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@v5        # delete this step if the runner already has Python 3.10+
+        with:
+          python-version: '3.12'
+      - name: Find release definitions
+        id: find
+        env:
+          DEFINITION: ${{ inputs.definition }}
+        run: python3 ci/discover.py
+
+  plan:
+    needs: discover
+    if: needs.discover.outputs.any == 'true'
+    runs-on: [self-hosted, linux, X64]
+    strategy:
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    # "Test-Plan" / "Prod-Plan": environments with the same four secrets but NO required reviewers,
+    # so the plan can be read before anyone is asked to approve. They can hold read-only Boomi users.
+    environment: ${{ matrix.environment }}-Plan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python3 -m pip install --quiet -r tools/requirements.txt
+      - name: Plan (read-only)
+        env:
+          DEFINITION_FILE: ${{ matrix.file }}
+          BOOMI_SRC_USER: ${{ secrets.BOOMI_SRC_USER }}
+          BOOMI_SRC_TOKEN: ${{ secrets.BOOMI_SRC_TOKEN }}
+          BOOMI_TGT_USER: ${{ secrets.BOOMI_TGT_USER }}
+          BOOMI_TGT_TOKEN: ${{ secrets.BOOMI_TGT_TOKEN }}
+        run: |
+          python3 tools/mf_to_manifest.py "$DEFINITION_FILE" > manifest.yml
+          python3 tools/pipeline.py manifest.yml --plan --report plan.json | tee plan.txt
+      - name: Show the plan on the run summary
+        if: always()
+        env:
+          DEFINITION_FILE: ${{ matrix.file }}
+        run: |
+          if [ -f plan.txt ]; then
+            { echo "### Plan: \`$DEFINITION_FILE\`"; echo '```'; cat plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plan-${{ strategy.job-index }}
+          path: |
+            manifest.yml
+            plan.json
+            plan.txt
+          if-no-files-found: ignore
+
+  apply:
+    needs: [discover, plan]
+    # Only from main, and only when asked for: always on a push, or mode "apply" on a manual run.
+    if: >-
+      needs.discover.outputs.any == 'true' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || inputs.mode == 'apply')
+    runs-on: [self-hosted, linux, X64]
+    strategy:
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    environment: ${{ matrix.environment }}   # "Test" / "Prod": required reviewers are configured here
+    concurrency:
+      group: boomi-${{ matrix.environment }}  # one run per target at a time
+      cancel-in-progress: false
+    env:
+      SLACK_BOT: ${{ secrets.SLACK_BOT }}     # optional
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python3 -m pip install --quiet -r tools/requirements.txt
+      - name: Apply
+        env:
+          DEFINITION_FILE: ${{ matrix.file }}
+          BOOMI_SRC_USER: ${{ secrets.BOOMI_SRC_USER }}
+          BOOMI_SRC_TOKEN: ${{ secrets.BOOMI_SRC_TOKEN }}
+          BOOMI_TGT_USER: ${{ secrets.BOOMI_TGT_USER }}
+          BOOMI_TGT_TOKEN: ${{ secrets.BOOMI_TGT_TOKEN }}
+        run: |
+          python3 tools/mf_to_manifest.py "$DEFINITION_FILE" > manifest.yml
+          python3 tools/pipeline.py manifest.yml --apply --report apply.json | tee apply.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apply-${{ strategy.job-index }}
+          path: |
+            manifest.yml
+            apply.json
+            apply.txt
+          if-no-files-found: ignore
+      - name: Notify Slack (optional)
+        if: always() && env.SLACK_BOT != ''
+        env:
+          SLACK_CHANNEL: ${{ vars.SLACK_CHANNEL || 'release' }}
+          DEFINITION_FILE: ${{ matrix.file }}
+          TARGET: ${{ matrix.environment }}
+          STATUS: ${{ job.status }}
+        run: |
+          curl -sS -X POST https://slack.com/api/chat.postMessage \
+            -H "Authorization: Bearer $SLACK_BOT" \
+            --data-urlencode "channel=$SLACK_CHANNEL" \
+            --data-urlencode "text=$TARGET: $DEFINITION_FILE $STATUS (commit ${GITHUB_SHA::7})" > /dev/null
