@@ -8,7 +8,7 @@ Usage:
 How each referenced component is resolved (in this order):
   1. <src-id>=<tgt-id> on the CLI or in --map-file   -> used as given, never created
   2. Connections                                      -> must be mapped (never copied, never auto-matched)
-  3. Found in the TARGET by exact name + type         -> reused (exactly one match)
+  3. Found in the TARGET (by its source marker, else exact name + type) -> reused (exactly one match)
   4. Several matches in the target                    -> run stops: map it explicitly
   5. Not in the target                                -> created, only with --recursive
 
@@ -32,11 +32,12 @@ Options:
                     (Not with --update.)
   --no-stamp        Do not record the source version (see below).
 
-Traceability: every PROCESS and API SERVICE the script creates or updates gets a line appended:
+Traceability: every component the script creates or updates gets a line appended to its description:
     Source: <source-account>/<component-id> v<source-version>
-  Process -> the component description.  API Service -> the Published Description
-  (the description in the API's metaInfo). Existing description text is kept.
+  An API Service also gets it in its Published Description. Existing description text is kept.
   The line has no timestamp on purpose, so an unchanged source still counts as "no change".
+  The same line is how a later run finds its copy again (by this marker first, then by exact name), so a
+  component keeps its own name and is updated in place instead of being copied again.
 
 Environment (the target needs its own API token; tokens belong to one account):
   BOOMI_SRC_ACCOUNT, BOOMI_SRC_USER, BOOMI_SRC_TOKEN
@@ -75,26 +76,22 @@ def append_text(existing, line):
 
 
 def apply_stamp(root, line):
-    """Process -> component description; API Service -> published description. True if applied."""
-    kind = root.get("type")
-    if kind == "process":
-        desc = root.find(f"{{{BNS}}}description")
-        if desc is None:
-            desc = ET.Element(f"{{{BNS}}}description")
-            enc = root.find(f"{{{BNS}}}encryptedValues")
-            root.insert(list(root).index(enc) + 1 if enc is not None else 0, desc)
-        desc.text = append_text(desc.text, line)
-        return True
-    if kind == "webservice":
+    """Every component gets the marker in its description (it is how the next run finds the copy, even if Boomi
+    renamed it). An API Service also gets it in its Published Description. True if applied."""
+    desc = root.find(f"{{{BNS}}}description")
+    if desc is None:
+        desc = ET.Element(f"{{{BNS}}}description")
+        enc = root.find(f"{{{BNS}}}encryptedValues")
+        root.insert(list(root).index(enc) + 1 if enc is not None else 0, desc)
+    desc.text = append_text(desc.text, line)
+    if root.get("type") == "webservice":
         obj = root.find(f"{{{BNS}}}object")
         ws = obj.find("webservice") if obj is not None else None
         meta = ws.find("metaInfo") if ws is not None else None
-        desc = meta.find("description") if meta is not None else None
-        if desc is None:
-            return False  # unexpected shape: never invent XML the schema might reject
-        desc.text = append_text(desc.text, line)
-        return True
-    return False
+        pub = meta.find("description") if meta is not None else None
+        if pub is not None:  # unexpected shape: never invent XML the schema might reject
+            pub.text = append_text(pub.text, line)
+    return True
 
 
 # ---------------------------------------------------------------- pure logic
@@ -220,7 +217,30 @@ class Api:
         if not r.ok:
             sys.exit(f"POST Component failed: {r.status_code}\n{r.text}")
         root = ET.fromstring(r.content)
+        self.last_name = root.get("name")          # Boomi may have appended a number to the name
         return root.get("componentId"), root.get("version")
+
+    def find_marked(self, name, ctype, marker):
+        """Live components of this type whose name starts with `name` (Boomi may have appended a number) and whose
+        description carries the source marker 'Source: <account>/<id>'. Finds an earlier run's copy even if renamed."""
+        def cond(op, prop, val):
+            return {"operator": op, "property": prop, "argument": [val]}
+        body = {"QueryFilter": {"expression": {"operator": "and", "nestedExpression": [
+            cond("LIKE", "name", (name or "").replace("%", "") + "%"), cond("EQUALS", "type", ctype),
+            cond("EQUALS", "currentVersion", "true"), cond("EQUALS", "deleted", "false")]}}}
+        r = self._call("POST", "ComponentMetadata/query", json=body, headers={"Accept": "application/json"})
+        if not r.ok:
+            return []
+        result = r.json().get("result", [])
+        result = [result] if isinstance(result, dict) else result
+        found = []
+        for hit in result[:50]:
+            root = ET.fromstring(self.get_xml(hit["componentId"]).encode("utf-8"))
+            desc = root.find(f"{{{BNS}}}description")
+            lines = [ln.strip() for ln in ((desc.text or "") if desc is not None else "").splitlines()]
+            if any(ln == marker or ln.startswith(marker + " ") for ln in lines):
+                found.append(hit)
+        return found
 
     def update(self, cid, xml_bytes):
         """Full update of an existing component; the platform saves it as a new version."""
@@ -252,9 +272,28 @@ def prune_stale(tgt, mappings):
     return stale
 
 
-def lookup_target(tgt, meta, prefer_folder=None):
-    """Return (kind, value, hit): kind is none | one | many."""
-    hits = tgt.find_by_name(meta.get("name"), meta.get("type"))
+def _marker(src, cid):
+    return f"Source: {src.account}/{cid}" if getattr(src, "account", None) else None
+
+
+def renamed_note(api, xml_bytes):
+    """Boomi appends a number when a name is already taken. Say so: it is why name matching alone loses the copy."""
+    got, want = getattr(api, "last_name", None), ET.fromstring(xml_bytes).get("name")
+    if got and want and got != want:
+        return (f"Boomi created '{got}' instead of '{want}' because that name is already in use in the target "
+                f"(a deleted component can still hold a name). Later runs find it by its source marker.")
+    return None
+
+
+def lookup_target(tgt, meta, prefer_folder=None, marker=None):
+    """Return (kind, value, hit): kind is none | one | many.
+    A copy made by an earlier run is found by its source marker first (Boomi may have renamed it),
+    then by exact name and type."""
+    hits = None
+    if marker and hasattr(tgt, "find_marked"):
+        hits = tgt.find_marked(meta.get("name"), meta.get("type"), marker) or None
+    if hits is None:
+        hits = tgt.find_by_name(meta.get("name"), meta.get("type"))
     if prefer_folder and len(hits) > 1:  # several matches: one inside the nominated folder wins
         inside = [h for h in hits if h.get("folderId") == prefer_folder]
         if len(inside) == 1:
@@ -275,7 +314,7 @@ def plan(src, tgt, root, mappings, folder_id=None):
     if not root_meta:
         sys.exit(f"{root} is not a live component in the source account")
     p["meta"][root] = root_meta
-    kind, val, hit = lookup_target(tgt, root_meta, folder_id)
+    kind, val, hit = lookup_target(tgt, root_meta, folder_id, marker=_marker(src, root))
     if kind == "one":
         p["root_existing"], p["root_existing_hit"] = val, hit
     elif kind == "many":
@@ -298,7 +337,7 @@ def plan(src, tgt, root, mappings, folder_id=None):
             if meta.get("type") == "connector-settings":
                 p["missing"][ref] = meta.get("name")
                 continue
-            kind, val, _ = lookup_target(tgt, meta, folder_id)
+            kind, val, _ = lookup_target(tgt, meta, folder_id, marker=_marker(src, ref))
             if kind == "one":
                 p["reuse"][ref] = val
             elif kind == "many":
@@ -466,10 +505,11 @@ def main():
         is_update = updating and cid == root
         kind = p["meta"].get(cid, {}).get("type", "?")
         stamp = None if args.no_stamp else make_stamp(src.account, cid, p["xml"][cid])
+        keep_name = (p["root_existing_hit"] or {}).get("name") if is_update else None   # an update keeps the copy's own name
         new_xml, hits, warnings, stamped = transform(
             p["xml"][cid], mappings,
             desired if is_update else args.folder_id,       # updates carry an explicit folder
-            args.name if cid == root else None,
+            (args.name or keep_name) if cid == root else None,
             p["root_existing"] if is_update else None,
             stamp)
         used.update(k for k, n in hits.items() if n)
@@ -493,6 +533,9 @@ def main():
         else:
             new_id, version = tgt.create(new_xml)
             print(f"created {cid} -> {new_id} (v{version}) [{kind}]")
+            note = renamed_note(tgt, new_xml)
+            if note:
+                print(f"WARNING {note}")
         mappings[cid] = new_id
         save()
     for k in sorted(cli_keys - used):
