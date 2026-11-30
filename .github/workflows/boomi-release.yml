@@ -28,6 +28,10 @@ defaults:
   run:
     shell: bash          # bash with pipefail, so a failing plan fails the step even when piped to tee
 
+# Runner prerequisites (one-off, done by an administrator, never by the workflow):
+#   python3 (3.9 or later), python3-venv, git      e.g.  sudo apt-get install -y python3 python3-venv git
+#   outbound access to PyPI, or a mirror (or install python3-requests and python3-yaml and delete the venv step)
+
 jobs:
   discover:
     runs-on: [self-hosted, linux, X64]      # or [ubuntu-latest]
@@ -38,9 +42,6 @@ jobs:
       - uses: actions/checkout@v4            # pin actions to a commit SHA per your policy
         with:
           fetch-depth: 2
-      - uses: actions/setup-python@v5        # delete this step if the runner already has Python 3.10+
-        with:
-          python-version: '3.12'
       - name: Find release definitions
         id: find
         env:
@@ -59,11 +60,11 @@ jobs:
     environment: ${{ matrix.environment }}-Plan
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install dependencies
-        run: python3 -m pip install --quiet -r tools/requirements.txt
+      - name: Python environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -r tools/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Plan (read-only)
         env:
           DEFINITION_FILE: ${{ matrix.file }}
@@ -110,11 +111,11 @@ jobs:
       SLACK_BOT: ${{ secrets.SLACK_BOT }}     # optional
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install dependencies
-        run: python3 -m pip install --quiet -r tools/requirements.txt
+      - name: Python environment
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet -r tools/requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Apply
         env:
           DEFINITION_FILE: ${{ matrix.file }}
