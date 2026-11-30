@@ -478,7 +478,8 @@ def apply_component(ctx, cid, mappings):
         updating = is_root and existing
         stamp = migrate.make_stamp(ctx.src.account, dcid, p["xml"][dcid])
         new_xml, _, warns, _ = migrate.transform(p["xml"][dcid], mappings, desired if updating else ctx.folder_id,
-                                                 None, existing if updating else None, stamp)
+                                                 hit.get("name") if updating else None,   # keep the copy's own name
+                                                 existing if updating else None, stamp)
         for w in warns:
             log(f"    WARNING {p['meta'].get(dcid, {}).get('name')}: {w}")
         if updating:
@@ -492,6 +493,10 @@ def apply_component(ctx, cid, mappings):
             guard(migrate.ensure_folder, ctx.tgt, existing, desired, ctx.folder_path)
         else:
             new_id, version = guard(ctx.tgt.create, new_xml)
+            note = migrate.renamed_note(ctx.tgt, new_xml)
+            if note:                      # a number on a name is never acceptable: stop, and say how to fix it
+                raise PipelineError(note + " Rename it in Boomi (or remove whatever holds that name), then run again: "
+                                    "the copy is found by its source marker, so nothing is duplicated.")
             action = "created"
         mappings[dcid] = new_id
         if is_root:
@@ -555,7 +560,7 @@ def apply_release(ctx, phases, keys):
                 log(f"    created dependency {d['name']} -> {d['target_id']}")
             log(f"    {res['action']} -> {res['target_id']}")
         else:
-            kind, val, _ = migrate.lookup_target(ctx.tgt, ctx.meta[cid], ctx.folder_id)
+            kind, val, _ = migrate.lookup_target(ctx.tgt, ctx.meta[cid], ctx.folder_id, marker=f"Source: {ctx.src.account}/{cid}")
             if kind != "one":
                 raise PipelineError(f"{ctx.meta[cid].get('name')}: expected exactly one match in the target, found {kind}")
             mappings[cid] = val
