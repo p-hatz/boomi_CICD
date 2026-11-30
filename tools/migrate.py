@@ -242,6 +242,28 @@ class Api:
                 found.append(hit)
         return found
 
+    def find_deleted(self, name, ctype):
+        """Soft-deleted components with this exact name and type. Boomi keeps a deleted component's name reserved,
+        so creating a new one with that name would be given a number."""
+        def eq(prop, val):
+            return {"operator": "EQUALS", "property": prop, "argument": [val]}
+        body = {"QueryFilter": {"expression": {"operator": "and", "nestedExpression": [
+            eq("name", name), eq("type", ctype), eq("currentVersion", "true"), eq("deleted", "true")]}}}
+        r = self._call("POST", "ComponentMetadata/query", json=body, headers={"Accept": "application/json"})
+        if not r.ok:
+            return []
+        result = r.json().get("result", [])
+        return [result] if isinstance(result, dict) else result
+
+    def restore(self, cid):
+        """Bring a deleted component back: same ID, same name, NOT a new component (ComponentMetadata create with the
+        deleted component's ID). The component is checked afterwards; nothing is assumed."""
+        r = self._call("POST", "ComponentMetadata", json={"componentId": cid}, headers={"Accept": "application/json"})
+        if not r.ok:
+            sys.exit(f"Restoring deleted component {cid} failed: {r.status_code}\n{r.text}")
+        if self.get_meta(cid) is None:
+            sys.exit(f"Component {cid} is still deleted after the restore request.")
+
     def update(self, cid, xml_bytes):
         """Full update of an existing component; the platform saves it as a new version."""
         r = self._call("POST", f"Component/{cid}", data=xml_bytes,
@@ -305,9 +327,18 @@ def lookup_target(tgt, meta, prefer_folder=None, marker=None):
     return "many", [h["componentId"] for h in hits], None
 
 
-def plan(src, tgt, root, mappings, folder_id=None):
-    """Walk the dependency tree once. Nothing is created here."""
-    p = {"order": [], "reuse": {}, "missing": {}, "ambiguous": {}, "xml": {}, "meta": {},
+def _revivable(tgt, meta):
+    """The one deleted component that holds this exact name and type, if any (several: ambiguous, so none)."""
+    if not hasattr(tgt, "find_deleted"):
+        return None
+    hits = tgt.find_deleted(meta.get("name"), meta.get("type"))
+    return hits[0] if len(hits) == 1 else None
+
+
+def plan(src, tgt, root, mappings, folder_id=None, restore_deleted=False):
+    """Walk the dependency tree once. Nothing is created or restored here.
+    With restore_deleted, a missing component whose name is held by a deleted one is planned as a RESTORE + update."""
+    p = {"order": [], "reuse": {}, "missing": {}, "ambiguous": {}, "xml": {}, "meta": {}, "restore": {},
          "root_existing": None, "root_existing_hit": None, "folder_id": folder_id, "stale": []}
     p["stale"] = prune_stale(tgt, mappings)   # a mapping to a deleted target component would make the API reject the XML
     root_meta = src.get_meta(root)
@@ -319,6 +350,10 @@ def plan(src, tgt, root, mappings, folder_id=None):
         p["root_existing"], p["root_existing_hit"] = val, hit
     elif kind == "many":
         p["ambiguous"][root] = (root_meta.get("name"), val)
+    elif restore_deleted:
+        dead = _revivable(tgt, root_meta)
+        if dead:
+            p["restore"][root] = dead
 
     seen = set()
 
@@ -343,6 +378,10 @@ def plan(src, tgt, root, mappings, folder_id=None):
             elif kind == "many":
                 p["ambiguous"][ref] = (meta.get("name"), val)
             else:
+                if restore_deleted:
+                    dead = _revivable(tgt, meta)
+                    if dead:
+                        p["restore"][ref] = dead
                 walk(ref)
         p["order"].append(cid)
 
@@ -366,6 +405,10 @@ def show_plan(p, root):
         if p.get("folder_id") and hit.get("folderId") != p["folder_id"]:
             print(f"  not in the nominated folder ({p.get('folder_path') or p['folder_id']}): "
                   f"--update will MOVE it there")
+    if p.get("restore"):
+        print("RESTORE (deleted components that still hold the name; brought back, then updated):")
+        for cid, dead in p["restore"].items():
+            print(f"  {label(cid)}  {cid} -> {dead.get('componentId')}")
     if p["reuse"]:
         print("REUSE (found in target by exact name + type):")
         for cid, tid in p["reuse"].items():
