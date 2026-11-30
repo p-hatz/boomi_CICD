@@ -1,7 +1,0 @@
-steps:
-  - task: UsePythonVersion@0
-    displayName: Use Python 3.12
-    inputs:
-      versionSpec: '3.12'
-  - script: python -m pip install --quiet -r tools/requirements.txt
-    displayName: Install dependencies
